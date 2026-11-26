@@ -1,3 +1,30 @@
+-- MEGA65 keyboard CPLD (LCMXO2-1200HC).
+--
+-- Two protocols on the 3-wire keyboard connector:
+--
+-- * MK-I synchronous (unchanged, works on every MEGA65): the host clocks
+--   KIO8, sends 128 LED/control bits on KIO9 and reads 128 key bits on KIO10.
+-- * Keyboard type 3 (FPGA-DUT-Manager ADR 0014, issue 0046): asynchronous
+--   8N1 UART at 2 Mb/s for long cables. Host -> keyboard on KIO9, keyboard
+--   -> host on KIO10, KIO8 held low by the host. Byte pairs: an address byte
+--   (bit 7 = 1, 7-bit word address) followed by a data byte (bit 7 = 0,
+--   7-bit word). Words 1..19 carry the bits of the MK-I frames (word w bit b
+--   = frame bit 7(w-1)+b), word 20 the CAPS/SHIFT LOCK state, word 21
+--   (keyboard -> host) the protocol version. Address 0 is never used, so a
+--   9-bit low run on KIO9 only occurs in a data byte of value 0: the
+--   keyboard measures it (auto-baud) and times both directions from it,
+--   which cancels the OSCH tolerance (+/-5.5 %). The host sends the sync
+--   pair (address 127, data 0) regularly. The keyboard enters type 3 on a
+--   valid pair received while KIO8 has been low for >= 42 us, answers with
+--   its words in rotation, and leaves type 3 100 ms after the last valid
+--   pair, or at once when KIO8 goes high (an MK-I host clocking).
+--
+-- Clock: OSCH at 24.18 MHz (was 12.09). The MK-I logic runs on a clock
+-- enable every second cycle, i.e. at exactly the old 12.09 MHz rate, so all
+-- of its cycle-timed constants (KIO8 4-sample filter, clock_duration = 31
+-- frame-start detect, LED PWM / scan counter cnt, cnt_idle ambulance timer,
+-- CAPS LOCK hold time) keep their old meaning unchanged; only the UART runs
+-- at the full 24.18 MHz (about 12 samples per bit).
 --
 library ieee;
 use ieee.std_logic_1164.all;
@@ -9,6 +36,11 @@ use machxo2.all;
 use work.version.all;
 
 ENTITY top IS
+  GENERIC (
+    -- type 3: stay this many OSCH cycles after the last valid pair
+    -- (100 ms at 24.18 MHz; shortened in simulation)
+    T3_TIMEOUT : natural := 2418000
+  );
   PORT (
     -- JTAG / Xilinx main FPGA communications channel
     -- We can't easily figure out how to make these GPIOs safely, so we will
@@ -53,7 +85,7 @@ ARCHITECTURE translated OF top IS
   
   COMPONENT OSCH
     -- synthesis translate_off
-    GENERIC (NOM_FREQ: string := "12.09");
+    GENERIC (NOM_FREQ: string := "24.18");
     -- synthesis translate_on
     PORT ( STDBY :IN std_logic;
            OSC :OUT std_logic;
@@ -62,7 +94,7 @@ ARCHITECTURE translated OF top IS
 
   attribute NOM_FREQ : string;
   
-  attribute NOM_FREQ of OSCinst0 : label is "12.09";
+  attribute NOM_FREQ of OSCinst0 : label is "24.18";
 
 
   signal osc_clk: std_logic;
@@ -106,21 +138,81 @@ ARCHITECTURE translated OF top IS
   signal last_last_kio8 : std_logic := '0';
 
   signal caps_lock_hold_time : integer  range 0 to (4*1048576-1) := 0;
+
+  -- MK-I clock enable: every second OSCH cycle = the old 12.09 MHz rate
+  signal ce : std_logic := '1';
+  signal mk1_kio10 : std_logic := '0';
+
+  -- keyboard type 3 (async UART, ADR 0014)
+  -- nominal 9 bit times in OSCH cycles at 2 Mb/s: 9 * 24.18 / 2 = 108.8;
+  -- accepted measurements cover the +/-5.5 % OSCH tolerance and reject the
+  -- longest other low run (7 bits at the slow end: 89 cycles)
+  constant L9_NOM : natural := 109;
+  constant L9_MIN : natural := 97;
+  constant L9_MAX : natural := 121;
+  constant T3_VERSION : std_logic_vector(6 downto 0) := "0000001";
+  signal k8_s : std_logic_vector(1 downto 0) := "00";
+  signal k9_s : std_logic_vector(2 downto 0) := "111";
+  signal k8_low : unsigned(9 downto 0) := (others => '0');
+  signal k8_high : unsigned(1 downto 0) := "00";
+  signal quiet : std_logic := '0';
+  signal lowrun : unsigned(7 downto 0) := (others => '0');
+  signal l9 : unsigned(7 downto 0) := to_unsigned(L9_NOM, 8);
+  signal rx_acc : unsigned(7 downto 0) := (others => '0');
+  signal rx_busy : std_logic := '0';
+  signal rx_bitn : integer range 0 to 9 := 0;
+  signal rx_sh : std_logic_vector(7 downto 0) := (others => '0');
+  signal rx_addr : std_logic_vector(6 downto 0) := (others => '0');
+  signal rx_addr_ok : std_logic := '0';
+  signal t3 : std_logic := '0';
+  signal t3_cnt : integer range 0 to T3_TIMEOUT := 0;
+  signal tx_on : std_logic := '0';
+  signal tx_acc : unsigned(7 downto 0) := (others => '0');
+  signal tx_bitn : integer range 0 to 19 := 0;
+  signal tx_word : integer range 1 to 21 := 1;
+  signal tx_data : std_logic_vector(6 downto 0) := (others => '0');
+  signal tx_bit : std_logic := '1';
+  -- host override of the lock LEDs (word 20): b0 CAPS override, b1 CAPS
+  -- value, b2 SHIFT override, b3 SHIFT value (value = as if the lock were on)
+  signal lock_ovr : std_logic_vector(3 downto 0) := "0000";
+  signal led_caps_i, led_shift_i : std_logic;
+  -- the logical MK-I keyboard -> host frame (bit k as the MEGA65 reads it)
+  signal frame : unsigned(127 downto 0);
   
 BEGIN
   
   clk <= osc_clk;
+
+  g_matrix : for k in 0 to 81 generate
+    frame(k) <= mega65_ordered_matrix(81 - k);
+  end generate;
+  g_date : for j in 0 to 13 generate
+    frame(82 + j) <= git_date(j);
+  end generate;
+  g_version : for j in 0 to 31 generate
+    frame(96 + j) <= git_version(j);
+  end generate;
+  led_caps_i  <= lock_ovr(1) when lock_ovr(0) = '1' else caps_lock;
+  led_shift_i <= lock_ovr(3) when lock_ovr(2) = '1' else shift_lock;
   
   OSCInst0: OSCH
                                         -- synthesis translate_off
-    GENERIC MAP ( NOM_FREQ => "12.09" )
+    GENERIC MAP ( NOM_FREQ => "24.18" )
     
                                         -- synthesis translate_on
     PORT MAP (STDBY=> '0', OSC=> osc_clk, SEDSTDBY=> open);
 
   process(clk)
+    variable a : integer range 0 to 127;
+    variable w : integer range 1 to 21;
+    variable nb : integer range 0 to 19;
+    variable wd : std_logic_vector(6 downto 0);
+    variable aw : std_logic_vector(6 downto 0);
   begin
     if (rising_edge(clk)) then
+      ce <= not ce;
+      if ce = '1' then
+      -- ==== MK-I logic, unchanged, at 12.09 MHz (clock enable) ====
       cnt <= cnt + X"00000001";
       cnt_idle <= cnt_idle + X"00000001";
 
@@ -184,7 +276,7 @@ BEGIN
           serial_data_out(i) <= git_version(31 - i);
         end loop;
         bit_number <= 0;
-        KIO10 <= '1';
+        mk1_kio10 <= '1';
       else
         if last_last_KIO8 = '0' and last_KIO8 = '1' then
          -- Latch data on rising edge
@@ -205,7 +297,7 @@ BEGIN
           -- which is why we read from element 79, but have 81 in the loop.)
           serial_data_out(127 downto 1) <= serial_data_out(126 downto 0);
           serial_data_out(0) <= serial_data_out(127);
-          KIO10 <= serial_data_out(125);
+          mk1_kio10 <= serial_data_out(125);
         end if;
       end if;
 
@@ -213,8 +305,8 @@ BEGIN
       if to_integer(cnt(7 downto 0)) = 0 then
         loop_count <= loop_count + 1;
         
-        LED_SHIFT <= shift_lock;
-        LED_CAPS <= caps_lock;
+        LED_SHIFT <= led_shift_i;
+        LED_CAPS <= led_caps_i;
         if x"00" /= mega65_control_data(7 downto 0) then
           LED_R2 <= '0';
         else
@@ -476,7 +568,164 @@ BEGIN
         end case;
       end if;
 
-      
+            end if;  -- ce
+
+      -- ==== keyboard type 3 (async UART), full OSCH rate ====
+      k8_s <= k8_s(0) & KIO8;
+      k9_s <= k9_s(1 downto 0) & KIO9;
+
+      -- KIO8 quiet: low for 1023 cycles (42 us). High for 3 cycles = an MK-I
+      -- host clocking: leave type 3 at once.
+      if k8_s(1) = '1' then
+        k8_low <= (others => '0');
+        quiet  <= '0';
+        if k8_high /= "11" then
+          k8_high <= k8_high + 1;
+        end if;
+      else
+        k8_high <= "00";
+        if k8_low /= "1111111111" then
+          k8_low <= k8_low + 1;
+        else
+          quiet <= '1';
+        end if;
+      end if;
+
+      -- auto-baud: a low run of L9_MIN..L9_MAX cycles is a data byte of
+      -- value 0 (start bit + 8 zero bits) = 9 bit times
+      if k9_s(1) = '0' then
+        if lowrun /= x"FF" then
+          lowrun <= lowrun + 1;
+        end if;
+      else
+        if k9_s(2) = '0' and quiet = '1' and lowrun >= L9_MIN and lowrun <= L9_MAX then
+          l9 <= lowrun;
+        end if;
+        lowrun <= (others => '0');
+      end if;
+
+      -- type 3 timeout / exit on MK-I clock
+      if t3 = '1' then
+        if k8_high = "11" then
+          t3 <= '0';
+        elsif t3_cnt = T3_TIMEOUT then
+          t3 <= '0';
+        else
+          t3_cnt <= t3_cnt + 1;
+        end if;
+      end if;
+
+      -- UART receiver: the bit timer adds 9 per cycle and wraps at l9, i.e.
+      -- one tick per l9/9 cycles; it starts at l9/2 = sample in mid-bit
+      if rx_busy = '0' then
+        if k9_s(2) = '1' and k9_s(1) = '0' then
+          rx_busy <= '1';
+          rx_bitn <= 0;
+          rx_acc  <= '0' & l9(7 downto 1);
+        end if;
+      elsif rx_acc + 9 >= l9 then
+        rx_acc <= rx_acc + 9 - l9;
+        if rx_bitn = 0 then
+          if k9_s(1) = '1' then
+            rx_busy <= '0';                 -- glitch, not a start bit
+          end if;
+          rx_bitn <= 1;
+        elsif rx_bitn /= 9 then
+          rx_sh   <= k9_s(1) & rx_sh(7 downto 1);
+          rx_bitn <= rx_bitn + 1;
+        else
+          rx_busy <= '0';
+          if k9_s(1) = '0' then
+            rx_addr_ok <= '0';              -- framing error
+          elsif rx_sh(7) = '1' then
+            rx_addr    <= rx_sh(6 downto 0);
+            rx_addr_ok <= '1';
+          else
+            rx_addr_ok <= '0';
+            if rx_addr_ok = '1' and quiet = '1' then
+              -- a valid pair
+              t3       <= '1';
+              t3_cnt   <= 0;
+              cnt_idle <= (others => '0');
+              a := to_integer(unsigned(rx_addr));
+              for ww in 1 to 19 loop
+                if a = ww then
+                  for b in 0 to 6 loop
+                    if 7 * (ww - 1) + b <= 127 then
+                      mega65_control_data(7 * (ww - 1) + b) <= rx_sh(b);
+                    end if;
+                  end loop;
+                end if;
+              end loop;
+              if a = 20 then
+                lock_ovr <= rx_sh(3 downto 0);
+              end if;
+            end if;
+          end if;
+        end if;
+      else
+        rx_acc <= rx_acc + 9;
+      end if;
+
+      -- UART transmitter: words 1..21 in rotation while in type 3, each as
+      -- an address byte and a data byte back to back (20 bits)
+      if tx_on = '0' or (tx_acc + 9 >= l9 and tx_bitn = 19) then
+        if tx_on = '1' then
+          tx_acc <= tx_acc + 9 - l9;
+          if tx_word = 21 then
+            w := 1;
+          else
+            w := tx_word + 1;
+          end if;
+        else
+          tx_acc <= (others => '0');
+          w := tx_word;
+        end if;
+        tx_word <= w;
+        if w <= 19 then
+          for b in 0 to 6 loop
+            if 7 * (w - 1) + b <= 127 then
+              wd(b) := frame(7 * (w - 1) + b);
+            else
+              wd(b) := '0';
+            end if;
+          end loop;
+        elsif w = 20 then
+          wd := "000" & led_shift_i & led_caps_i & shift_lock & caps_lock;
+        else
+          wd := T3_VERSION;
+        end if;
+        tx_data <= wd;
+        tx_bitn <= 0;
+        if t3 = '1' then
+          tx_on  <= '1';
+          tx_bit <= '0';                    -- start bit of the address byte
+        else
+          tx_on  <= '0';
+          tx_bit <= '1';
+        end if;
+      elsif tx_acc + 9 >= l9 then
+        tx_acc  <= tx_acc + 9 - l9;
+        nb      := tx_bitn + 1;
+        aw      := std_logic_vector(to_unsigned(tx_word, 7));
+        tx_bitn <= nb;
+        case nb is
+          when 1 to 7   => tx_bit <= aw(nb - 1);
+          when 8 | 9    => tx_bit <= '1';   -- bit 7 (address), stop
+          when 10       => tx_bit <= '0';   -- start of the data byte
+          when 11 to 17 => tx_bit <= tx_data(nb - 11);
+          when 18       => tx_bit <= '0';   -- bit 7 (data)
+          when others   => tx_bit <= '1';   -- stop
+        end case;
+      else
+        tx_acc <= tx_acc + 9;
+      end if;
+
+      if t3 = '1' or tx_on = '1' then
+        KIO10 <= tx_bit;
+      else
+        KIO10 <= mk1_kio10;
+      end if;
     end if;
   end process;
   
