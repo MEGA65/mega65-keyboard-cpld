@@ -15,3 +15,14 @@ be connected to the MEGA65 mainboard.
 
 Use `./clean.sh` to remove files that where build. Also removes the archive!
 
+
+## Keyboard type 3 (branch `type3`)
+
+Besides the MK-I synchronous protocol (unchanged, works on every MEGA65)
+this firmware speaks keyboard type 3: an asynchronous 2 Mb/s UART mode for
+keyboard cables up to 3 m, used by the FPGA-DUT-Manager supervisor. The
+protocol is specified in FPGA-DUT-Manager `docs/adrs/0014-keyboard-type3-async.md`
+(issue 0046). OSCH runs at 24.18 MHz; the MK-I logic runs on a clock enable
+at the old 12.09 MHz rate. Simulation (nvc) lives in FPGA-DUT-Manager:
+`tb_megakey_mk1_compat` (MK-I identical to 2ed09bd), `tb_kbd_t3_host`,
+`tb_kbd_phys_host`.
