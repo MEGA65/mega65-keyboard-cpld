@@ -2,3 +2,7 @@ build.log
 impl1/
 src/version.vhdl
 version.txt
+toolchain/
+build_open/
+build_open.log
+mega65-kbd-cpld-*.tgz
