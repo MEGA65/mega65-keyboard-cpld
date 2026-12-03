@@ -6,3 +6,4 @@ toolchain/
 build_open/
 build_open.log
 mega65-kbd-cpld-*.tgz
+build_sim/
