@@ -48,9 +48,9 @@ unless:
 The JEDEC file is made from the compressed bitstream by `scripts/bit2jed.py`
 (the configuration flash holds the bitstream itself), with Diamond's default
 feature row (JTAG port enabled, so the CPLD stays reprogrammable over JTAG).
-It programs like a Diamond one: `./program.sh` (Diamond Programmer, no
-licence needed for programming) or e.g. `openFPGALoader -f
-impl1/megakey_impl1.jed`.
+It is programmed like a Diamond one: `./program.sh` (Diamond), the
+standalone Lattice Programmer with `impl1/megakey_impl1.xcf`, or e.g.
+`openFPGALoader -f impl1/megakey_impl1.jed`.
 
 `tests/run_sim.sh` runs `tests/tb_type3_uart.vhd` with GHDL (type-3 UART
 framing and 2 Mb/s bit timing at the nominal OSCH frequency and at both ends
